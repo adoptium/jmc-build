@@ -156,7 +156,7 @@ jobs:
 
       # Show test results in GitHub Actions
       - name: Publish Test Report
-        uses: dorny/test-reporter@v3.2.0
+        uses: dorny/test-reporter@v3.3.1
         if: always() # Always runs even if the job fails
         with:
           name: Unit Tests
