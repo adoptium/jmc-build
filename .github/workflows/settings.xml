@@ -25,13 +25,13 @@
     <servers>
         <server>
             <id>jmc-publish</id>
-            <username>${publish.user}</username>
-            <password>${publish.password}</password>
+            <username>${env.JMC_MAVEN_USER}</username>
+            <password>${env.JMC_MAVEN_TOKEN}</password>
         </server>
         <server>
             <id>jmc-publish-snapshot</id>
-            <username>${publish.user}</username>
-            <password>${publish.password}</password>
+            <username>${env.JMC_MAVEN_USER}</username>
+            <password>${env.JMC_MAVEN_TOKEN}</password>
         </server>
     </servers>
     <activeProfiles>

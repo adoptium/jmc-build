@@ -36,7 +36,7 @@ jobs:
     name: Update release
     runs-on: ubuntu-latest
     outputs:
-      release: ${{ github.event.inputs.release || true }}
+      publish: ${{ github.repository == 'adoptium/jmc-build' && github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || inputs.release == true) }}
       releaseTag: ${{ github.event.inputs.releaseTag || '10.0.0-SNAPSHOT' }}
       checkoutRef: ${{ github.event.inputs.checkoutRef || 'master' }}
       version: ${{ github.event.inputs.version || '10.0.0-SNAPSHOT' }}
@@ -50,6 +50,12 @@ jobs:
     needs: release
     name: Build
     runs-on: ubuntu-latest
+    environment: ${{ needs.release.outputs.publish == 'true' && github.event_name == 'workflow_dispatch' && 'production' || 'snapshots' }}
+    permissions:
+      actions: read
+      checks: write
+      contents: write
+      id-token: write
     env:
       MAVEN_OPTS: -Xmx2048m -Declipse.p2.mirrors=false
     steps:
@@ -60,7 +66,9 @@ jobs:
           ref: ${{ needs.release.outputs.checkoutRef }}
 
       - name: Create release.txt
-        run: git rev-parse HEAD > release-${{ needs.release.outputs.version }}.txt
+        env:
+          VERSION: ${{ needs.release.outputs.version }}
+        run: git rev-parse HEAD > "release-${VERSION}.txt"
 
       - name: Checkout JMC Overrides
         uses: actions/checkout@v7.0.1
@@ -77,9 +85,16 @@ jobs:
 
       - name: Change to final version
         if: ${{ ! endsWith(needs.release.outputs.version, '-SNAPSHOT') }}
+        env:
+          VERSION: ${{ needs.release.outputs.version }}
         run: |
-          find . ! -path "*/.git/**" -type f -name "pom.xml" -exec sed -i s/"${{ needs.release.outputs.version }}-SNAPSHOT"/"${{ needs.release.outputs.version }}"/ {} \;
-          find . ! -path "*/.git/**" -type f \( -name "feature.xml" -o -name "MANIFEST.MF" \) -exec sed -i s/"${{ needs.release.outputs.version }}.qualifier"/"${{ needs.release.outputs.version }}"/ {} \;
+          if [[ ! "$VERSION" =~ ^[0-9]+(\.[0-9]+)+$ ]]; then
+            echo "::error::Expected a numeric dotted release version"
+            exit 1
+          fi
+          VERSION_PATTERN=${VERSION//./\\.}
+          find . ! -path "*/.git/**" -type f -name "pom.xml" -exec sed -i "s/${VERSION_PATTERN}-SNAPSHOT/${VERSION}/" {} \;
+          find . ! -path "*/.git/**" -type f \( -name "feature.xml" -o -name "MANIFEST.MF" \) -exec sed -i "s/${VERSION_PATTERN}\.qualifier/${VERSION}/" {} \;
           echo "MAVEN_OPTS=$MAVEN_OPTS -DskipNexusStagingDeployMojo=true -Dchangelist=" >> $GITHUB_ENV
 
       - name: Set up JDK 17
@@ -114,28 +129,10 @@ jobs:
           mvn install
         working-directory: core
 
-      - name: Deploy core libraries
-        if: needs.release.outputs.release
-        run: |
-          mvn deploy --settings $GITHUB_WORKSPACE/.m2/settings.xml -Dpublish.user=$USERNAME -Dpublish.password=$PASSWORD -Drelease.repo=https://adoptium.jfrog.io/artifactory/jmc-libs -Dsnapshot.repo=https://adoptium.jfrog.io/artifactory/jmc-libs-snapshots -Dgpg.skip=true -DskipTests=true
-        env:
-          USERNAME: ${{ secrets.ARTIFACTORY_USER }}
-          PASSWORD: ${{ secrets.ARTIFACTORY_PASSWORD }}
-        working-directory: core
-
       - name: Build & test agent
         run: |
           mvn verify
           mvn install
-        working-directory: agent
-
-      - name: Deploy agent libraries
-        if: needs.release.outputs.release
-        run: |
-          mvn deploy --settings $GITHUB_WORKSPACE/.m2/settings.xml -Dpublish.user=$USERNAME -Dpublish.password=$PASSWORD -Drelease.repo=https://adoptium.jfrog.io/artifactory/jmc-libs -Dsnapshot.repo=https://adoptium.jfrog.io/artifactory/jmc-libs-snapshots -Dgpg.skip=true -DskipTests=true
-        env:
-          USERNAME: ${{ secrets.ARTIFACTORY_USER }}
-          PASSWORD: ${{ secrets.ARTIFACTORY_PASSWORD }}
         working-directory: agent
 
       - name: Build & test
@@ -166,17 +163,45 @@ jobs:
           list-suites: failed
           list-tests: failed
 
-      - name: Deploy update sites
-        if: needs.release.outputs.release
-        run: |
-          curl -X DELETE -u "$USERNAME:$PASSWORD" https://adoptium.jfrog.io/artifactory/jmc-snapshots/ide
-          find . -type f -exec curl -o /dev/null -s -u "$USERNAME:$PASSWORD" -T \'{}\' https://adoptium.jfrog.io/artifactory/jmc-snapshots/ide/\'{}\' \;
+      - name: Authenticate to Artifactory
+        if: needs.release.outputs.publish == 'true'
+        id: artifactory
+        uses: jfrog/setup-jfrog-cli@4c2f06da03095113100534a16d58d8a252680949 # v5.3.5
         env:
-          USERNAME: ${{ secrets.ARTIFACTORY_USER }}
-          PASSWORD: ${{ secrets.ARTIFACTORY_PASSWORD }}
+          JF_URL: https://adoptium.jfrog.io
+        with:
+          oidc-provider-name: github-adoptium-jmc
+          oidc-audience: jfrog-github-adoptium-jmc
+          disable-auto-build-publish: true
+          disable-auto-evidence-collection: true
+          disable-job-summary: true
+
+      - name: Deploy core and agent libraries
+        if: needs.release.outputs.publish == 'true'
+        env:
+          JMC_MAVEN_USER: ${{ steps.artifactory.outputs.oidc-user }}
+          JMC_MAVEN_TOKEN: ${{ steps.artifactory.outputs.oidc-token }}
+        run: |
+          : "${JMC_MAVEN_USER:?Missing JFrog OIDC user}" "${JMC_MAVEN_TOKEN:?Missing JFrog OIDC token}"
+          for module in core agent; do
+            mvn -f "$module/pom.xml" deploy --settings "$GITHUB_WORKSPACE/.m2/settings.xml" \
+              -Drelease.repo=https://adoptium.jfrog.io/artifactory/jmc-libs \
+              -Dsnapshot.repo=https://adoptium.jfrog.io/artifactory/jmc-libs-snapshots \
+              -Dgpg.skip=true -DskipTests=true
+          done
+
+      - name: Deploy update sites
+        if: needs.release.outputs.publish == 'true'
+        run: |
+          if [[ ! -f content.jar && ! -f content.xml ]]; then
+            echo "::error::JMC update site is missing its content index"
+            exit 1
+          fi
+          jf rt delete jmc-snapshots/ide/ --quiet
+          jf rt upload '*' jmc-snapshots/ide/ --flat=false --fail-no-op=true
         working-directory: application/org.openjdk.jmc.updatesite.ide/target/repository
 
-      - if: needs.release.outputs.release
+      - if: needs.release.outputs.publish == 'true'
         name: Delete old linux assets from ${{ needs.release.outputs.releaseTag }}
         uses: mknejp/delete-release-assets@ea7ff12c30ef2589fe4311264f3a336d01325030 # v1
         with:
@@ -193,7 +218,7 @@ jobs:
 
       - name: Deploy release assets
         uses: softprops/action-gh-release@v3.1.1
-        if: needs.release.outputs.release
+        if: needs.release.outputs.publish == 'true'
         with:
           files: |
             release-${{ needs.release.outputs.version }}.txt
